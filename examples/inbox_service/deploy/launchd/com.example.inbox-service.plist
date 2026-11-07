@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Per-user agent: starts when YOU log in.   ~/Library/LaunchAgents/com.example.inbox-service.plist
+  System daemon:  starts at boot.            /Library/LaunchDaemons/com.example.inbox-service.plist
+                  (add a UserName key so it does not run as root)
+
+  launchd does not expand ~ or $HOME: replace every /Users/YOU with real absolute paths.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.inbox-service</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/inbox_service</string>
+        <string>--inbox</string>
+        <string>/Users/YOU/Inbox</string>
+        <string>--processed</string>
+        <string>/Users/YOU/Inbox-processed</string>
+        <string>--failed</string>
+        <string>/Users/YOU/Inbox-failed</string>
+    </array>
+
+    <!-- Start at load (login for agents, boot for daemons) ... -->
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- ... and restart if it exits abnormally, but not after a clean stop. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- `launchctl bootout` sends SIGTERM, then SIGKILL after this many seconds. -->
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOU/Library/Logs/inbox-service.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/Library/Logs/inbox-service.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

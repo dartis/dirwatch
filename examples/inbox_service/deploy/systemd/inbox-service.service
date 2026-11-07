@@ -1,0 +1,46 @@
+# /etc/systemd/system/inbox-service.service
+#
+#   sudo useradd --system --no-create-home inbox            # dedicated account (optional)
+#   sudo install -m 755 build/examples/inbox_service /usr/local/bin/
+#   sudo cp inbox-service.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now inbox-service              # start now and at every boot
+#
+#   journalctl -u inbox-service -f                          # logs
+#   sudo systemctl reload inbox-service                     # rescan the inbox (SIGHUP)
+#   sudo systemctl stop inbox-service                       # graceful stop (SIGTERM)
+
+[Unit]
+Description=dirwatch inbox service
+Documentation=file:///usr/local/share/doc/dirwatch/README.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+# For an inbox on a network mount, also add: RequiresMountsFor=/srv/inbox
+# Give up after 5 failed starts in 2 minutes instead of restarting forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=inbox
+Group=inbox
+ExecStart=/usr/local/bin/inbox_service \
+    --inbox /srv/inbox \
+    --processed /srv/inbox-processed \
+    --failed /srv/inbox-failed
+# Add --poll if /srv/inbox is an NFS/SMB mount written to by other machines.
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+# Hardening: read-only system, writable only where the service works.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/inbox /srv/inbox-processed /srv/inbox-failed
+
+[Install]
+WantedBy=multi-user.target
