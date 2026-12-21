@@ -23,7 +23,8 @@ enum class BackendKind : std::uint8_t {
 /// Where handlers run.
 enum class DispatchMode : std::uint8_t {
     Thread,  ///< A dedicated dispatcher thread invokes handlers serially (default).
-    Manual,  ///< No thread: call Watcher::dispatch() from your own loop (GUI/event loop integration).
+    Manual,  ///< Handlers run inside Watcher::dispatch(), called from your own loop (GUI/event loop
+             ///< integration). Watcher::wait_handle() becomes readable when there is work.
 };
 
 /// Options for the Watcher as a whole.
@@ -40,6 +41,9 @@ struct WatcherOptions {
 
     /// Scan period for the Poll backend.
     std::chrono::milliseconds poll_interval = 1000ms;
+
+    /// How often a lost root (see WatchOptions::rewatch) is checked for having come back.
+    std::chrono::milliseconds rewatch_interval = 1000ms;
 };
 
 /// Per-watch override of the Watcher's backend.
@@ -71,6 +75,27 @@ struct WatchOptions {
 
     /// Backend override for this watch (e.g. Poll for a network share while local roots stay native).
     WatchBackend backend = WatchBackend::Default;
+
+    /// Quiet period for this watch, overriding WatcherOptions::debounce (0 = deliver raw).
+    std::optional<std::chrono::milliseconds> debounce{};
+
+    /// Report Settled for a file once it has stopped changing for this long (size and modification
+    /// time unchanged; on Linux a close after writing settles it at once). 0 = off. Use it to start
+    /// work on files only once they are completely written (uploads, copies, scanner output).
+    std::chrono::milliseconds settle{0};
+
+    /// Report Created (with Event::scanned set) for everything already inside the root when the
+    /// watch starts, so a startup backlog goes through the same handlers as live changes.
+    bool report_existing = false;
+
+    /// When the root is deleted or moved away the watch becomes WatchState::Lost. With this set it
+    /// is restored automatically once a directory exists at the same path again, and its contents
+    /// are reported as Created (scanned). Useful for network shares and folders that get recreated.
+    bool rewatch = false;
+
+    /// After an Overflow error (events were lost), automatically call Watcher::rescan() for this
+    /// watch.
+    bool rescan_on_overflow = false;
 };
 
 /// Which events a handler receives (in addition to its ActionMask).

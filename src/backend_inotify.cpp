@@ -22,7 +22,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kMask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO |
-                                IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK;
+                                IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK;
 
 // The two halves of a rename normally arrive in the same read(); this bounds how long we wait
 // for IN_MOVED_TO before deciding the entry left the watched tree.
@@ -47,14 +47,16 @@ public:
     }
 
     std::expected<void, Error> add(const RootSpec& spec) override {
-        return cmds_.run([&]() -> std::expected<void, Error> { return do_add(spec); }, [this] { wake(); });
+        return cmds_.run([&]() -> std::expected<void, Error> { return do_add(spec); },
+                         [&]() -> std::expected<void, Error> { return std::unexpected(thread_gone(spec)); },
+                         [this] { wake(); });
     }
 
     void remove(WatchId id) override {
         cmds_.run([&] {
             roots_.erase(id);
             prune();
-        }, [this] { wake(); });
+        }, [] {}, [this] { wake(); });
     }
 
 private:
@@ -63,6 +65,11 @@ private:
         bool dir;
         Clock::time_point when;
     };
+
+    static Error thread_gone(const RootSpec& spec) {
+        return Error{.code = ErrorCode::BackendFailure, .path = spec.root, .watch = spec.id,
+                     .detail = "inotify backend thread has stopped"};
+    }
 
     void wake() const {
         const std::uint64_t one = 1;
@@ -80,6 +87,13 @@ private:
         return {};
     }
 
+    /// Does any root want "closed after writing" hints (WatchOptions::settle)?
+    [[nodiscard]] bool wants_close_hints() const {
+        for (const auto& [_, r] : roots_)
+            if (r.options.settle.count() > 0) return true;
+        return false;
+    }
+
     [[nodiscard]] bool wanted(const fs::path& dir) const {
         for (const auto& [_, r] : roots_)
             if (r.wants_directory(dir)) return true;
@@ -90,24 +104,19 @@ private:
     /// the operation (resource exhaustion); vanished/unreadable subdirectories are skipped.
     std::error_code watch_tree(const fs::path& dir) {
         if (auto ec = add_dir(dir)) return ec;
-        std::error_code ec;
-        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
-        for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        std::error_code fatal;
+        walk_tree(dir, [&](const fs::directory_entry& de) {
+            if (fatal) return false;
             std::error_code sec;
-            if (!it->is_directory(sec) || it->is_symlink(sec)) {
-                it.disable_recursion_pending();
-                continue;
+            if (!de.is_directory(sec) || de.is_symlink(sec)) return false;
+            if (!wanted(de.path())) return false;
+            if (auto aec = add_dir(de.path())) {
+                if (aec == std::errc::no_space_on_device || aec == std::errc::too_many_files_open) fatal = aec;
+                return false;  // otherwise vanished or unreadable: skip it
             }
-            if (!wanted(it->path())) {
-                it.disable_recursion_pending();
-                continue;
-            }
-            if (auto aec = add_dir(it->path())) {
-                if (aec == std::errc::no_space_on_device || aec == std::errc::too_many_files_open) return aec;
-                it.disable_recursion_pending();  // vanished or unreadable: skip it
-            }
-        }
-        return {};
+            return true;
+        });
+        return fatal;
     }
 
     void remove_wd(int wd) {
@@ -174,6 +183,11 @@ private:
     // ---- event loop ----------------------------------------------------------------------------
 
     void loop() {
+        event_loop();
+        cmds_.close();  // however the loop ended, add()/remove() must not wait for this thread
+    }
+
+    void event_loop() {
         alignas(struct inotify_event) char buf[64 * 1024];
         while (!stop_.load()) {
             pollfd fds[2] = {{fd_, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
@@ -266,6 +280,11 @@ private:
             e.metadata_only = true;
             out.push_back(std::move(e));
         }
+        if ((ie.mask & IN_CLOSE_WRITE) && !isdir && wants_close_hints()) {
+            auto e = ev(Action::Modified, EntryType::File, full);
+            e.closed_write = true;
+            out.push_back(std::move(e));
+        }
         // inotify only says "not a directory" for deletions; File is the overwhelmingly common case.
         if (ie.mask & IN_DELETE) out.push_back(ev(Action::Deleted, isdir ? EntryType::Directory : EntryType::File, full));
         if (ie.mask & IN_MOVED_FROM) moves_[ie.cookie] = {full, isdir, Clock::now()};
@@ -278,6 +297,9 @@ private:
                     rewrite_subtree(from, full);
                     prune();  // e.g. moved into an excluded directory
                     if (wanted(full)) (void)watch_tree(full);  // e.g. moved out of an excluded directory
+                    // Roots that could not see the old location (excluded, or another root) get
+                    // this as Created: report its contents too, as for any directory moved in.
+                    for (const auto& [_, r] : roots_) synthesize_if_newly_visible(r, from, full, out);
                 }
             } else {  // moved in from outside every watched directory
                 out.push_back(ev(Action::Created, isdir ? EntryType::Directory : file_type(), full));

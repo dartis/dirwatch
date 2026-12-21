@@ -92,13 +92,18 @@ public:
     }
 
     std::expected<void, Error> add(const RootSpec& spec) override {
-        return cmds_.run([&]() -> std::expected<void, Error> { return do_add(spec); }, [this] { wake(); });
+        return cmds_.run([&]() -> std::expected<void, Error> { return do_add(spec); },
+                         [&]() -> std::expected<void, Error> {
+                             return std::unexpected(Error{.code = ErrorCode::BackendFailure, .path = spec.root, .watch = spec.id,
+                                                          .detail = "Windows backend thread has stopped"});
+                         },
+                         [this] { wake(); });
     }
 
     void remove(WatchId id) override {
         cmds_.run([&] {
             if (auto it = watches_.find(id); it != watches_.end()) close(it);
-        }, [this] { wake(); });
+        }, [] {}, [this] { wake(); });
     }
 
 private:
@@ -117,8 +122,9 @@ private:
         bool extended = true;
         bool io_pending = false;
         bool closing = false;
-        fs::path rename_old;
+        fs::path rename_old;  // RENAMED_OLD_NAME awaiting its RENAMED_NEW_NAME
         EntryType rename_old_type = EntryType::Unknown;
+        Clock::time_point rename_old_when{};
         std::unordered_map<LONGLONG, Removed> removed;  // by file id, awaiting a matching ADDED
     };
     using WatchMap = std::map<WatchId, std::unique_ptr<Watch>>;
@@ -147,6 +153,12 @@ private:
     }
 
     std::expected<void, Error> do_add(const RootSpec& spec) {
+        // A removed watch stays in the map until its cancelled read completes; its completion key
+        // is the WatchId, so the id cannot be reused before then. (Only the core's rewatch reuses
+        // ids, and it simply tries again later.)
+        if (watches_.contains(spec.id))
+            return std::unexpected(Error{.code = ErrorCode::BackendFailure, .path = spec.root, .watch = spec.id,
+                                         .detail = "previous watch of this id is still closing"});
         auto w = std::make_unique<Watch>();
         w->spec = spec;
         w->filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
@@ -189,11 +201,16 @@ private:
     }
 
     void loop() {
+        event_loop();
+        cmds_.close();  // however the loop ended, add()/remove() must not wait for this thread
+    }
+
+    void event_loop() {
         bool shutting_down = false;
         auto next_root_check = Clock::now() + kRootCheckInterval;
         for (;;) {
             bool any_pending_pairs = false;
-            for (const auto& [_, w] : watches_) any_pending_pairs |= !w->removed.empty();
+            for (const auto& [_, w] : watches_) any_pending_pairs |= !w->removed.empty() || !w->rename_old.empty();
             const auto wait = any_pending_pairs ? kMovePairWindow / 2 : kRootCheckInterval;
 
             DWORD bytes = 0;
@@ -255,6 +272,7 @@ private:
         }
         if (!ok) {
             if (err == ERROR_NOTIFY_ENUM_DIR) {
+                w.rename_old.clear();  // its partner was among the lost notifications
                 sink_.report(Error{.code = ErrorCode::Overflow, .path = w.spec.root, .watch = id});
             } else if (err == ERROR_OPERATION_ABORTED) {
                 // Cancelled by someone else (e.g. the thread that issued it exited). Re-arm below.
@@ -263,6 +281,7 @@ private:
                 return;
             }
         } else if (bytes == 0) {
+            w.rename_old.clear();
             sink_.report(Error{.code = ErrorCode::Overflow, .path = w.spec.root, .watch = id});
         } else if (w.extended) {
             parse_extended(w, out);
@@ -298,6 +317,13 @@ private:
         if (type == EntryType::Directory && w.spec.wants_directory(full)) synthesize_children(w.spec, full, out);
     }
 
+    /// A rename (or remove+add pair) within this root.
+    void renamed(Watch& w, const fs::path& full, EntryType type, fs::path old, std::vector<RawEvent>& out) {
+        out.push_back(ev(w, Action::Renamed, type, full, old));
+        // From an excluded location the directory's contents were never reported.
+        if (type == EntryType::Directory) synthesize_if_newly_visible(w.spec, old, full, out);
+    }
+
     void parse_extended(Watch& w, std::vector<RawEvent>& out) {
         const auto* base = reinterpret_cast<const std::byte*>(w.buf.get());
         const auto now = Clock::now();
@@ -310,8 +336,9 @@ private:
                 case FILE_ACTION_ADDED:
                     if (auto r = id ? w.removed.find(id) : w.removed.end(); r != w.removed.end()) {
                         // Same file id removed then added: a move between directories of this tree.
-                        out.push_back(ev(w, Action::Renamed, type, full, std::move(r->second.path)));
+                        fs::path old = std::move(r->second.path);
                         w.removed.erase(r);
+                        renamed(w, full, type, std::move(old), out);
                     } else {
                         added(w, full, type, out);
                     }
@@ -326,9 +353,10 @@ private:
                 case FILE_ACTION_RENAMED_OLD_NAME:
                     w.rename_old = full;
                     w.rename_old_type = type;
+                    w.rename_old_when = now;
                     break;
                 case FILE_ACTION_RENAMED_NEW_NAME:
-                    if (!w.rename_old.empty()) out.push_back(ev(w, Action::Renamed, type, full, std::exchange(w.rename_old, {})));
+                    if (!w.rename_old.empty()) renamed(w, full, type, std::exchange(w.rename_old, {}), out);
                     else added(w, full, type, out);
                     break;
                 default:
@@ -356,9 +384,11 @@ private:
                     break;
                 case FILE_ACTION_RENAMED_OLD_NAME:
                     w.rename_old = full;
+                    w.rename_old_type = EntryType::Unknown;
+                    w.rename_old_when = Clock::now();
                     break;
                 case FILE_ACTION_RENAMED_NEW_NAME:
-                    if (!w.rename_old.empty()) out.push_back(ev(w, Action::Renamed, entry_type(full), full, std::exchange(w.rename_old, {})));
+                    if (!w.rename_old.empty()) renamed(w, full, entry_type(full), std::exchange(w.rename_old, {}), out);
                     else added(w, full, entry_type(full), out);
                     break;
                 default:
@@ -370,6 +400,10 @@ private:
     }
 
     void expire_removed(Watch& w, Clock::time_point now, std::vector<RawEvent>& out) {
+        // An old name whose new name never came: renamed out of sight. Without this it could pair
+        // with an unrelated RENAMED_NEW_NAME much later.
+        if (!w.rename_old.empty() && now - w.rename_old_when >= kMovePairWindow)
+            out.push_back(ev(w, Action::Deleted, w.rename_old_type, std::exchange(w.rename_old, {})));
         for (auto it = w.removed.begin(); it != w.removed.end();) {
             if (now - it->second.when < kMovePairWindow) {
                 ++it;

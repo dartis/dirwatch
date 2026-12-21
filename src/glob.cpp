@@ -93,44 +93,125 @@ bool match_segments(const std::vector<std::string>& pat, std::size_t i,
     return j == path.size();
 }
 
+/// Index just past the character class starting at p[i] == '[', or npos if unterminated.
+std::size_t class_end(std::string_view p, std::size_t i) {
+    std::size_t j = i + 1;
+    if (j < p.size() && (p[j] == '!' || p[j] == '^')) ++j;
+    if (j < p.size() && p[j] == ']') ++j;  // a leading ']' is a member
+    for (; j < p.size(); ++j) {
+        if (p[j] == '\\') { ++j; continue; }
+        if (p[j] == ']') return j + 1;
+    }
+    return std::string_view::npos;
+}
+
+/// "a{b,c{d,e}}f" -> {"abf", "acdf", "acef"}. Braces without a top-level comma, unmatched braces,
+/// escaped braces and braces inside [...] are literal. Capped to keep hostile patterns cheap.
+std::vector<std::string> expand_braces(std::string_view p) {
+    constexpr std::size_t kMaxAlternatives = 256;
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        const char c = p[i];
+        if (c == '\\') { ++i; continue; }
+        if (c == '[') {
+            if (const auto e = class_end(p, i); e != std::string_view::npos) i = e - 1;
+            continue;
+        }
+        if (c != '{') continue;
+        // Find the matching '}' and the top-level commas.
+        std::vector<std::size_t> commas;
+        std::size_t depth = 0, close = std::string_view::npos;
+        for (std::size_t j = i + 1; j < p.size() && close == std::string_view::npos; ++j) {
+            const char d = p[j];
+            if (d == '\\') { ++j; continue; }
+            if (d == '[') {
+                if (const auto e = class_end(p, j); e != std::string_view::npos) j = e - 1;
+                continue;
+            }
+            if (d == '{') ++depth;
+            else if (d == '}') {
+                if (depth == 0) close = j;
+                else --depth;
+            } else if (d == ',' && depth == 0) {
+                commas.push_back(j);
+            }
+        }
+        if (close == std::string_view::npos) break;  // unmatched: the rest is literal
+        if (commas.empty()) continue;                 // "{x}" is literal
+        const std::string_view prefix = p.substr(0, i), suffix = p.substr(close + 1);
+        std::vector<std::string> out;
+        std::size_t start = i + 1;
+        commas.push_back(close);
+        for (const std::size_t end : commas) {
+            std::string alt{prefix};
+            alt += p.substr(start, end - start);
+            alt += suffix;
+            for (auto& e : expand_braces(alt)) {
+                if (out.size() >= kMaxAlternatives) return out;
+                out.push_back(std::move(e));
+            }
+            start = end + 1;
+        }
+        return out;
+    }
+    return {std::string(p)};
+}
+
 }  // namespace
 
 Glob::Glob(std::string_view pattern, bool case_insensitive) : pattern_(pattern), icase_(case_insensitive) {
     std::string_view p = pattern;
-    bool anchored = false;
-    if (p.starts_with("./")) { p.remove_prefix(2); anchored = true; }
-    else if (p.starts_with('/')) { p.remove_prefix(1); anchored = true; }
-    while (p.ends_with('/')) p.remove_suffix(1);
-    basename_only_ = !anchored && p.find('/') == std::string_view::npos;
-    for (auto seg : split(p)) segments_.emplace_back(seg);
+    if (p.ends_with('/') && !(p.size() >= 2 && p[p.size() - 2] == '\\')) {
+        dir_only_ = true;
+        while (p.ends_with('/')) p.remove_suffix(1);
+    }
+    for (const std::string& expanded : expand_braces(p)) {
+        std::string_view e = expanded;
+        Alternative alt;
+        bool anchored = false;
+        if (e.starts_with("./")) { e.remove_prefix(2); anchored = true; }
+        else if (e.starts_with('/')) { e.remove_prefix(1); anchored = true; }
+        while (e.ends_with('/')) e.remove_suffix(1);
+        alt.basename_only = !anchored && e.find('/') == std::string_view::npos;
+        for (auto seg : split(e)) alt.segments.emplace_back(seg);
+        if (!alt.segments.empty()) alts_.push_back(std::move(alt));
+    }
 }
 
-bool Glob::match(std::string_view relative_path) const {
-    if (segments_.empty()) return false;
+bool Glob::match(std::string_view relative_path, bool is_dir) const {
+    if (alts_.empty() || (dir_only_ && !is_dir)) return false;
     const auto parts = split(relative_path);
     if (parts.empty()) return false;
-    if (basename_only_) return segment_match(segments_.front(), parts.back(), icase_);
-    return match_segments(segments_, 0, parts, 0, icase_);
+    for (const Alternative& a : alts_) {
+        if (a.basename_only ? segment_match(a.segments.front(), parts.back(), icase_)
+                            : match_segments(a.segments, 0, parts, 0, icase_))
+            return true;
+    }
+    return false;
 }
 
 GlobSet::GlobSet(const std::vector<std::string>& patterns, bool case_insensitive) {
     globs_.reserve(patterns.size());
-    for (const auto& p : patterns) globs_.emplace_back(p, case_insensitive);
+    for (const auto& p : patterns) {
+        const bool negated = p.starts_with('!');
+        globs_.push_back({Glob(negated ? std::string_view(p).substr(1) : std::string_view(p), case_insensitive), negated});
+    }
 }
 
-bool GlobSet::matches(std::string_view relative_path) const {
-    for (const auto& g : globs_)
-        if (g.match(relative_path)) return true;
+bool GlobSet::matches(std::string_view relative_path, bool is_dir) const {
+    // Last matching pattern decides; walk backwards so the common case stops early.
+    for (auto it = globs_.rbegin(); it != globs_.rend(); ++it)
+        if (it->glob.match(relative_path, is_dir)) return !it->negated;
     return false;
 }
 
-bool GlobSet::matches_self_or_ancestor(std::string_view relative_path) const {
+bool GlobSet::matches_self_or_ancestor(std::string_view relative_path, bool is_dir) const {
     if (globs_.empty()) return false;
-    // Check "a", "a/b", "a/b/c" for "a/b/c".
+    // Check "a", "a/b" (directories), then "a/b/c" itself.
     for (std::size_t pos = 0;;) {
         const std::size_t slash = relative_path.find('/', pos);
-        if (matches(relative_path.substr(0, slash))) return true;
-        if (slash == std::string_view::npos) return false;
+        const bool self = slash == std::string_view::npos;
+        if (matches(relative_path.substr(0, slash), self ? is_dir : true)) return true;
+        if (self) return false;
         pos = slash + 1;
     }
 }

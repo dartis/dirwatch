@@ -67,3 +67,47 @@ TEST("globset: ancestor matching excludes whole directories") {
     CHECK(!ex.matches_self_or_ancestor("src/main.cpp"));
     CHECK(!ex.matches_self_or_ancestor("gitx"));
 }
+
+TEST("glob: brace alternatives") {
+    CHECK(Glob("*.{jpg,png}").match("a/b.png"));
+    CHECK(Glob("*.{jpg,png}").match("b.jpg"));
+    CHECK(!Glob("*.{jpg,png}").match("b.gif"));
+    CHECK(Glob("{src,lib}/**/*.cpp").match("lib/x/a.cpp"));
+    CHECK(!Glob("{src,lib}/**/*.cpp").match("test/a.cpp"));
+    CHECK(Glob("a{b,c{d,e}}f").match("acef"));
+    CHECK(Glob("a{b,c{d,e}}f").match("abf"));
+    CHECK(!Glob("a{b,c{d,e}}f").match("acf"));
+    CHECK(Glob("{x}").match("{x}"));        // no comma: literal
+    CHECK(Glob("a{b").match("a{b"));        // unmatched: literal
+    CHECK(Glob("\\{a,b\\}").match("{a,b}"));  // escaped: literal
+    CHECK(Glob("[{]x").match("{x"));        // inside a class: literal
+    CHECK(Glob("{a,}.txt").match(".txt"));  // empty alternative
+}
+
+TEST("glob: trailing slash matches directories only") {
+    CHECK(Glob("logs/").match("logs", true));
+    CHECK(!Glob("logs/").match("logs", false));
+    CHECK(Glob("logs/").match("a/logs", true));
+    CHECK(Glob("logs").match("logs", false));  // without the slash: anything
+    GlobSet ex({"logs/"}, false);
+    CHECK(ex.matches_self_or_ancestor("logs/today.txt"));        // ancestors are directories
+    CHECK(!ex.matches_self_or_ancestor("logs", false));          // a file named logs
+    CHECK(ex.matches_self_or_ancestor("logs", true));
+}
+
+TEST("globset: negation, last match wins") {
+    GlobSet inc({"*.log", "!keep.log"}, false);
+    CHECK(inc.matches("a.log"));
+    CHECK(!inc.matches("keep.log"));
+    CHECK(!inc.matches("x/keep.log"));
+    CHECK(!inc.matches("a.txt"));
+    GlobSet again({"*.log", "!keep.log", "keep.log"}, false);
+    CHECK(again.matches("keep.log"));
+    GlobSet ex({"build/*", "!build/keep.txt"}, false);
+    CHECK(ex.matches_self_or_ancestor("build/out.o"));
+    CHECK(!ex.matches_self_or_ancestor("build/keep.txt"));
+    // As in .gitignore, an excluded directory cannot have entries brought back.
+    GlobSet dir({"build", "!build/keep.txt"}, false);
+    CHECK(dir.matches_self_or_ancestor("build/keep.txt"));
+    CHECK(GlobSet({"\\!bang"}, false).matches("!bang"));
+}

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "backend.hpp"
 
+#include <utility>
+
 namespace dirwatch::detail {
 
 EntryType entry_type(const fs::path& p) noexcept {
@@ -43,28 +45,85 @@ bool RootSpec::wants_directory(const fs::path& dir) const {
     if (dir == root) return true;
     if (!options.recursive) return false;
     const auto rel = relative_utf8(dir, root);
-    return rel && !exclude.matches_self_or_ancestor(*rel);
+    return rel && !exclude.matches_self_or_ancestor(*rel, true);
+}
+
+bool RootSpec::in_scope(const fs::path& p, bool is_dir) const {
+    const auto rel = relative_utf8(p, root);
+    if (!rel) return false;
+    if (!options.recursive && rel->find('/') != std::string::npos) return false;
+    return !exclude.matches_self_or_ancestor(*rel, is_dir);
+}
+
+bool walk_tree(const fs::path& dir, const std::function<bool(const fs::directory_entry&)>& visit, bool* vanished) {
+    if (vanished) *vanished = false;
+    std::vector<fs::path> stack{dir};
+    bool is_root = true;
+    while (!stack.empty()) {
+        const fs::path d = std::move(stack.back());
+        stack.pop_back();
+        std::error_code ec;
+        fs::directory_iterator it(d, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            if (is_root) return false;
+            if (vanished && (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory)) *vanished = true;
+            continue;  // vanished or unreadable since its parent was listed: skip just this one
+        }
+        is_root = false;
+        // An error while reading ends this directory's listing (the iterator becomes end) but
+        // never the walk.
+        for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+            const fs::directory_entry& de = *it;
+            std::error_code sec;
+            const bool is_dir = de.is_directory(sec) && !de.is_symlink(sec);
+            if (visit(de) && is_dir) stack.push_back(de.path());
+        }
+    }
+    return true;
 }
 
 void synthesize_children(const RootSpec& spec, const fs::path& dir, std::vector<RawEvent>& out) {
     if (!spec.options.scan_new_directories || !spec.options.recursive) return;
-    std::error_code ec;
-    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
-    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
-        const fs::path& p = it->path();
+    // Depth-first with each directory reported before it is descended into: a parent's Created
+    // always precedes its children's.
+    walk_tree(dir, [&](const fs::directory_entry& de) {
+        const fs::path& p = de.path();
         const auto rel = relative_utf8(p, spec.root);
-        if (rel && spec.exclude.matches_self_or_ancestor(*rel)) {
-            if (it->is_directory(ec)) it.disable_recursion_pending();
-            ec.clear();
-            continue;
-        }
+        std::error_code ec;
+        if (rel && spec.exclude.matches_self_or_ancestor(*rel, de.is_directory(ec) && !de.is_symlink(ec))) return false;
         RawEvent ev;
         ev.action = Action::Created;
         ev.type = entry_type(p);
         ev.path = p;
         ev.source = spec.id;
         out.push_back(std::move(ev));
-    }
+        return true;
+    });
+}
+
+void scan_existing(const RootSpec& spec, const std::function<void(std::vector<RawEvent>&&)>& emit) {
+    constexpr std::size_t kChunk = 1024;
+    std::vector<RawEvent> out;
+    walk_tree(spec.root, [&](const fs::directory_entry& de) {
+        std::error_code ec;
+        const bool is_dir = de.is_directory(ec) && !de.is_symlink(ec);
+        if (!spec.in_scope(de.path(), is_dir)) return false;
+        RawEvent ev;
+        ev.action = Action::Created;
+        ev.type = entry_type(de.path());
+        ev.path = de.path();
+        ev.source = spec.id;
+        ev.scanned = true;
+        out.push_back(std::move(ev));
+        if (out.size() >= kChunk) emit(std::exchange(out, {}));
+        return spec.options.recursive;
+    });
+    if (!out.empty()) emit(std::move(out));
+}
+
+void synthesize_if_newly_visible(const RootSpec& spec, const fs::path& from, const fs::path& to,
+                                 std::vector<RawEvent>& out) {
+    if (!spec.in_scope(from, true) && spec.in_scope(to, true) && spec.wants_directory(to)) synthesize_children(spec, to, out);
 }
 
 #if defined(_WIN32)

@@ -1,4 +1,4 @@
-add_executable(dirwatch_unit main.cpp test_glob.cpp test_coalescer.cpp)
+add_executable(dirwatch_unit main.cpp test_glob.cpp test_coalescer.cpp test_internals.cpp)
 target_link_libraries(dirwatch_unit PRIVATE dirwatch::dirwatch)
 target_include_directories(dirwatch_unit PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME dirwatch_unit COMMAND dirwatch_unit)

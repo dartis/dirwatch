@@ -6,8 +6,13 @@
 // interpreted against the current filesystem state:
 //   * renames arrive as two ItemRenamed events sharing an inode; whichever path still exists is
 //     the destination. An unpaired half means the entry moved in or out of the watched tree.
-//   * ItemCreated can be "sticky" (still set on later events for the same path). A path is only
-//     reported Created once, and only if its birth time is after the stream started.
+//   * ItemCreated can be "sticky": still set on later events for the same path, including for
+//     entries created up to ~30 s *before* the stream started (measured on macOS 15). A path is
+//     only reported Created once, and only if it is new: born after the stream started, or born
+//     too long ago for a sticky flag (kStickyCreatedWindow) yet changed after the start. The second
+//     case is a copy made by a tool that preserves the source's birth time (ditto, Finder,
+//     cp -p): its birth time is old but it is new to us. (Such a copy of a source born less than
+//     kStickyCreatedWindow before the stream started is still missed.)
 #include "backend.hpp"
 
 #include <CoreServices/CoreServices.h>
@@ -27,6 +32,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto kRenamePairWindow = std::chrono::milliseconds{50};
 constexpr std::size_t kSeenLimit = 100'000;
+constexpr std::chrono::seconds kStickyCreatedWindow{60};
 
 constexpr FSEventStreamEventFlags kDropped = kFSEventStreamEventFlagMustScanSubDirs |
                                              kFSEventStreamEventFlagUserDropped |
@@ -52,11 +58,42 @@ EntryType type_from_flags(FSEventStreamEventFlags f) {
     return EntryType::Unknown;
 }
 
-bool born_after(const fs::path& p, const timespec& t) {
+bool at_or_after(const timespec& a, const timespec& b) {
+    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
+}
+
+/// Is the entry at `p`, which carries ItemCreated, really new since `started`? See the top comment.
+bool is_new_since(const fs::path& p, const timespec& started) {
     struct stat st {};
     if (::lstat(p.c_str(), &st) != 0) return false;
-    const timespec& b = st.st_birthtimespec;
-    return b.tv_sec > t.tv_sec || (b.tv_sec == t.tv_sec && b.tv_nsec >= t.tv_nsec);
+    if (at_or_after(st.st_birthtimespec, started)) return true;
+    timespec sticky_limit = started;
+    sticky_limit.tv_sec -= static_cast<time_t>(kStickyCreatedWindow.count());
+    return !at_or_after(st.st_birthtimespec, sticky_limit) && at_or_after(st.st_ctimespec, started);
+}
+
+/// Directories the kernel can skip for us: FSEventStreamSetExclusionPaths takes up to 8 absolute
+/// paths. Only exclude patterns that name a literal path (no wildcards) qualify; "build" is a
+/// basename pattern matching at any depth, so excluding <root>/build in the kernel covers part of
+/// it and the core's filtering covers the rest. Skipped entirely if any pattern is a negation.
+std::vector<fs::path> kernel_exclusions(const RootSpec& spec) {
+    constexpr std::size_t kMaxExclusionPaths = 8;
+    std::vector<fs::path> out;
+    for (const auto& pat : spec.options.exclude)
+        if (pat.starts_with('!')) return {};
+    for (const auto& pat : spec.options.exclude) {
+        if (out.size() == kMaxExclusionPaths) break;
+        std::string_view v = pat;
+        if (v.find_first_of("*?[{\\") != std::string_view::npos) continue;
+        if (v.starts_with("./")) v.remove_prefix(2);
+        else if (v.starts_with('/')) v.remove_prefix(1);
+        while (v.ends_with('/')) v.remove_suffix(1);
+        if (v.empty() || v == "." || v.find("..") != std::string_view::npos) continue;
+        fs::path p = spec.root / fs::path(std::string(v));
+        std::error_code ec;
+        if (fs::is_directory(fs::symlink_status(p, ec))) out.push_back(std::move(p));
+    }
+    return out;
 }
 
 struct State;
@@ -137,8 +174,12 @@ void handle(Stream& s, const fs::path& p, FSEventStreamEventFlags f, std::uint64
     if (f & (kFSEventStreamEventFlagHistoryDone | kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount)) return;
     if (p == s.spec.root) return;
 
-    const EntryType type = type_from_flags(f);
     const bool exists = exists_nofollow(p);
+    // Type flags accumulate per path, so after "delete file x, mkdir x" both IsFile and IsDir are
+    // set: trust the filesystem for what is there now.
+    EntryType type = type_from_flags(f);
+    if (exists && !(f & kFSEventStreamEventFlagItemRenamed))
+        if (const EntryType now = entry_type(p); now != EntryType::Unknown) type = now;
     const bool created = (f & kFSEventStreamEventFlagItemCreated) && !s.seen.contains(p.native());
 
     if (f & kFSEventStreamEventFlagItemRenamed) {
@@ -165,27 +206,47 @@ void handle(Stream& s, const fs::path& p, FSEventStreamEventFlags f, std::uint64
         // A temp file created and renamed in one burst ("atomic save"): report its creation so the
         // coalescer can fold Created(tmp)+Renamed(tmp->target) into Created(target).
         if ((from_flags & kFSEventStreamEventFlagItemCreated) && !s.seen.contains(from.native()) &&
-            born_after(to, s.started))
+            is_new_since(to, s.started))
             out.push_back(ev(s, Action::Created, type, from));
         out.push_back(ev(s, Action::Renamed, type, to, from));
+        // From an excluded location the directory's contents were never reported.
+        if (type == EntryType::Directory) synthesize_if_newly_visible(s.spec, from, to, out);
         s.seen.erase(from.native());
         remember(s, to);
         return;
     }
 
     if (!exists) {
-        if (created) out.push_back(ev(s, Action::Created, type, p));  // transient; coalescer cancels the pair
+        // Created and removed in one burst: a transient entry, and the coalescer cancels the pair.
+        // But soon after the stream starts ItemCreated may be a sticky leftover from before it, and
+        // the entry is gone, so its birth time can't tell. Then report the deletion: a Deleted for
+        // a transient file is harmless, losing the deletion of a file that was there is not.
+        timespec now{};
+        ::clock_gettime(CLOCK_REALTIME, &now);
+        const bool may_be_sticky = now.tv_sec - s.started.tv_sec <= kStickyCreatedWindow.count();
+        if (created && !may_be_sticky) out.push_back(ev(s, Action::Created, type, p));
         if (created || (f & kFSEventStreamEventFlagItemRemoved)) out.push_back(ev(s, Action::Deleted, type, p));
         s.seen.erase(p.native());
         return;
     }
 
-    const bool is_new = created && born_after(p, s.started);
+    // Replaced by a different kind of entry: the flags also name the kind that was removed.
+    EntryType replaced = EntryType::Unknown;
+    if (f & kFSEventStreamEventFlagItemRemoved) {
+        if ((f & kFSEventStreamEventFlagItemIsDir) && type != EntryType::Directory) replaced = EntryType::Directory;
+        else if ((f & (kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsHardlink)) && type != EntryType::File)
+            replaced = EntryType::File;
+        else if ((f & kFSEventStreamEventFlagItemIsSymlink) && type != EntryType::Symlink) replaced = EntryType::Symlink;
+    }
+    if (replaced != EntryType::Unknown) out.push_back(ev(s, Action::Deleted, replaced, p));
+
+    const bool is_new = created && is_new_since(p, s.started);
     if (is_new) {
         out.push_back(ev(s, Action::Created, type, p));
         remember(s, p);
     } else if ((f & kFSEventStreamEventFlagItemRemoved) && (f & kFSEventStreamEventFlagItemCreated)) {
-        out.push_back(ev(s, Action::Modified, type, p));  // removed and re-created: replaced
+        // Removed and re-created: replaced.
+        out.push_back(ev(s, replaced != EntryType::Unknown ? Action::Created : Action::Modified, type, p));
     }
     if (!is_new && (f & kFSEventStreamEventFlagItemModified)) {
         out.push_back(ev(s, Action::Modified, type, p));
@@ -299,6 +360,17 @@ private:
         CFRelease(cfroot);
         if (!s->ref)
             return std::unexpected(Error{.code = ErrorCode::BackendFailure, .path = spec.root, .watch = spec.id, .detail = "FSEventStreamCreate"});
+        if (const auto excluded = kernel_exclusions(spec); !excluded.empty()) {
+            CFMutableArrayRef arr = CFArrayCreateMutable(nullptr, static_cast<CFIndex>(excluded.size()), &kCFTypeArrayCallBacks);
+            for (const auto& p : excluded) {
+                if (CFStringRef cf = CFStringCreateWithFileSystemRepresentation(nullptr, p.c_str())) {
+                    CFArrayAppendValue(arr, cf);
+                    CFRelease(cf);
+                }
+            }
+            FSEventStreamSetExclusionPaths(s->ref, arr);  // best effort: filtering stays in the core
+            CFRelease(arr);
+        }
         FSEventStreamSetDispatchQueue(s->ref, queue_);
         if (!FSEventStreamStart(s->ref)) {
             FSEventStreamInvalidate(s->ref);

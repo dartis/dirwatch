@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <unordered_map>
@@ -20,6 +21,7 @@
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <time.h>
 #endif
 
 namespace dirwatch::detail {
@@ -31,7 +33,42 @@ struct Entry {
     std::int64_t mtime = 0;  // nanoseconds (POSIX) / 100 ns FILETIME ticks (Windows); only compared
     std::uint64_t dev = 0;
     std::uint64_t ino = 0;  // 0 = no stable id
+    std::uint64_t hash = 0;
+    bool hashed = false;    // `hash` is set (racy entries only, see hash_if_racy)
+    std::uint32_t links = 0;  // hard link count (POSIX non-directories); 0 = unknown
 };
+
+// Filesystems with coarse timestamps (FAT: 2 s, HFS+: 1 s, some network filesystems) can rewrite a
+// file with the same size inside one timestamp tick, invisible to (size, mtime). As git does for
+// its index, a file modified within kRacyWindow of the scan is "racy": we also remember a hash of
+// its content (small files only), and a later scan compares it.
+constexpr std::int64_t kRacyWindowSeconds = 3;
+constexpr std::uintmax_t kRacyHashLimit = 1 << 20;
+
+std::uint64_t content_hash(const fs::path& p, bool& ok) {
+    std::ifstream in(p, std::ios::binary);
+    ok = static_cast<bool>(in);
+    std::uint64_t h = 1469598103934665603ull;  // FNV-1a
+    char buf[16 * 1024];
+    while (in) {
+        in.read(buf, sizeof buf);
+        for (std::streamsize i = 0; i < in.gcount(); ++i) {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 1099511628211ull;
+        }
+    }
+    ok = ok && in.eof();
+    return h;
+}
+
+/// `ticks_per_second`: units of Entry::mtime; `now`: the scan's start in the same units and epoch.
+void hash_if_racy(const fs::path& p, Entry& e, std::int64_t now, std::int64_t ticks_per_second) {
+    if (e.type != EntryType::File || e.size > kRacyHashLimit) return;
+    if (e.mtime < now - kRacyWindowSeconds * ticks_per_second) return;
+    bool ok = false;
+    e.hash = content_hash(p, ok);
+    e.hashed = ok;
+}
 
 using Snapshot = std::unordered_map<fs::path::string_type, Entry>;
 
@@ -52,40 +89,60 @@ std::optional<Entry> stat_entry(const fs::directory_entry& de) {
 #endif
     e.dev = static_cast<std::uint64_t>(st.st_dev);
     e.ino = static_cast<std::uint64_t>(st.st_ino);
+    if (e.type != EntryType::Directory) e.links = static_cast<std::uint32_t>(st.st_nlink);
     return e;
 }
 
-/// Returns nullopt if the root itself is gone/unreadable.
-std::optional<Snapshot> scan(const RootSpec& spec) {
+/// One pass. `vanished`: a directory disappeared mid-walk (e.g. renamed), so the snapshot is torn.
+std::optional<Snapshot> scan_once(const RootSpec& spec, bool& vanished) {
     std::error_code ec;
     if (!fs::is_directory(spec.root, ec)) return std::nullopt;
     Snapshot snap;
-    fs::recursive_directory_iterator it(spec.root, fs::directory_options::skip_permission_denied, ec);
-    if (ec) return std::nullopt;
-    for (const fs::recursive_directory_iterator end; it != end; it.increment(ec)) {
-        if (ec) { ec.clear(); continue; }  // entry vanished mid-scan; keep going
-        const fs::directory_entry& de = *it;
-        if (!spec.options.recursive) it.disable_recursion_pending();
+    timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    const std::int64_t now = std::int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+    // walk_tree, not recursive_directory_iterator: one subdirectory vanishing mid-scan must not
+    // truncate the snapshot, or everything after it would be reported Deleted (then Created again).
+    const bool ok = walk_tree(spec.root, [&](const fs::directory_entry& de) {
+        auto e = stat_entry(de);
+        if (!e) return false;  // vanished since the directory was listed
         const auto rel = relative_utf8(de.path(), spec.root);
-        if (rel && spec.exclude.matches_self_or_ancestor(*rel)) {
-            it.disable_recursion_pending();
-            continue;
+        if (rel && spec.exclude.matches_self_or_ancestor(*rel, e->type == EntryType::Directory)) return false;
+        hash_if_racy(de.path(), *e, now, 1'000'000'000);
+        snap.emplace(de.path().native(), *e);
+        return spec.options.recursive;
+    }, &vanished);
+    if (!ok) return std::nullopt;
+    // An entry moved from a directory not yet walked into one already walked is missed; one moved
+    // the other way is seen twice. The second case shows as one singly-linked inode at two paths.
+    if (!vanished) {
+        std::unordered_map<std::uint64_t, std::uint64_t> seen;  // ino -> dev
+        for (const auto& [_, e] : snap) {
+            if (e.links != 1) continue;
+            if (auto [it, fresh] = seen.try_emplace(e.ino, e.dev); !fresh && it->second == e.dev) {
+                vanished = true;
+                break;
+            }
         }
-        if (auto e = stat_entry(de)) snap.emplace(de.path().native(), *e);
     }
     return snap;
 }
+
+
 
 #else  // _WIN32
 
 /// Enumerates with GetFileInformationByHandleEx(FileIdBothDirectoryInfo): batches of entries that
 /// include each entry's NTFS/ReFS file id, so renames are detected exactly.
-std::optional<Snapshot> scan(const RootSpec& spec) {
+std::optional<Snapshot> scan_once(const RootSpec& spec, bool& vanished) {
     Snapshot snap;
     std::vector<fs::path> pending{spec.root};
     constexpr DWORD kBuf = 64 * 1024;
     auto buf = std::make_unique<std::uint64_t[]>(kBuf / sizeof(std::uint64_t));  // 8-byte aligned
     bool first = true;
+    FILETIME ft{};
+    ::GetSystemTimeAsFileTime(&ft);
+    const std::int64_t now = static_cast<std::int64_t>((std::uint64_t{ft.dwHighDateTime} << 32) | ft.dwLowDateTime);
     while (!pending.empty()) {
         const fs::path dir = std::move(pending.back());
         pending.pop_back();
@@ -94,7 +151,9 @@ std::optional<Snapshot> scan(const RootSpec& spec) {
                                  FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             if (first) return std::nullopt;  // the root itself is gone
-            continue;                        // a subdirectory vanished or is unreadable
+            const DWORD e = ::GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) vanished = true;
+            continue;  // a subdirectory vanished or is unreadable
         }
         first = false;
         FILE_INFO_BY_HANDLE_CLASS cls = FileIdBothDirectoryRestartInfo;
@@ -107,16 +166,18 @@ std::optional<Snapshot> scan(const RootSpec& spec) {
                 if (name != L"." && name != L"..") {
                     fs::path p = dir / name;
                     const auto rel = relative_utf8(p, spec.root);
-                    if (!rel || !spec.exclude.matches_self_or_ancestor(*rel)) {
+                    const DWORD a = e->FileAttributes;
+                    const EntryType type = (a & FILE_ATTRIBUTE_REPARSE_POINT) ? EntryType::Symlink
+                                           : (a & FILE_ATTRIBUTE_DIRECTORY)   ? EntryType::Directory
+                                                                              : EntryType::File;
+                    if (!rel || !spec.exclude.matches_self_or_ancestor(*rel, type == EntryType::Directory)) {
                         Entry en;
-                        const DWORD a = e->FileAttributes;
-                        en.type = (a & FILE_ATTRIBUTE_REPARSE_POINT) ? EntryType::Symlink
-                                  : (a & FILE_ATTRIBUTE_DIRECTORY)   ? EntryType::Directory
-                                                                     : EntryType::File;
+                        en.type = type;
                         en.size = en.type == EntryType::File ? static_cast<std::uintmax_t>(e->EndOfFile.QuadPart) : 0;
                         en.mtime = e->LastWriteTime.QuadPart;
                         en.ino = static_cast<std::uint64_t>(e->FileId.QuadPart);
                         if (en.type == EntryType::Directory && spec.options.recursive) pending.push_back(p);
+                        hash_if_racy(p, en, now, 10'000'000);
                         snap.emplace(p.native(), en);
                     }
                 }
@@ -130,6 +191,20 @@ std::optional<Snapshot> scan(const RootSpec& spec) {
 }
 
 #endif
+
+/// Returns nullopt if the root itself is gone/unreadable. A torn snapshot (directory renamed while
+/// it was being walked) would report the directory's contents as deleted and then created again,
+/// so retry a few times for a consistent one.
+std::optional<Snapshot> scan(const RootSpec& spec) {
+    constexpr int kAttempts = 3;
+    std::optional<Snapshot> snap;
+    for (int i = 0; i < kAttempts; ++i) {
+        bool vanished = false;
+        snap = scan_once(spec, vanished);
+        if (!snap || !vanished) break;
+    }
+    return snap;
+}
 
 RawEvent make(Action a, EntryType t, fs::path p, WatchId id, fs::path old = {}) {
     RawEvent r;
@@ -158,7 +233,8 @@ void diff(const RootSpec& spec, const Snapshot& before, const Snapshot& after, s
         } else if (it->second.type != e.type || (e.ino && it->second.ino != e.ino)) {
             removed.emplace_back(p, e);  // replaced by a different entry
             added.emplace_back(p, it->second);
-        } else if (it->second.size != e.size || it->second.mtime != e.mtime) {
+        } else if (it->second.size != e.size || it->second.mtime != e.mtime ||
+                   (e.hashed && it->second.hashed && it->second.hash != e.hash)) {
             modified.push_back(p);
         }
     }
@@ -278,6 +354,21 @@ public:
         cv_.wait(lk, [&] { return scanning_ != id; });
     }
 
+    bool rescan(WatchId id) override {
+        std::unique_lock lk(mu_);
+        cv_.wait(lk, [&] { return stop_ || scanning_ == 0; });
+        auto it = roots_.find(id);
+        if (stop_ || it == roots_.end()) return true;  // gone: nothing to report
+        auto st = it->second;
+        scanning_ = id;
+        lk.unlock();
+        poll_one(*st);
+        lk.lock();
+        scanning_ = 0;
+        cv_.notify_all();
+        return true;
+    }
+
 private:
     struct State {
         RootSpec spec;
@@ -294,6 +385,7 @@ private:
             std::vector<std::shared_ptr<State>> roots;
             for (auto& [_, s] : roots_) roots.push_back(s);
             for (auto& st : roots) {
+                cv_.wait(lk, [&] { return stop_ || scanning_ == 0; });  // a rescan() may be running
                 if (stop_) break;
                 if (!roots_.contains(st->spec.id)) continue;  // removed meanwhile
                 scanning_ = st->spec.id;

@@ -13,6 +13,14 @@
 #include <random>
 #include <thread>
 
+#if defined(__APPLE__)
+#include <sys/attr.h>
+#include <unistd.h>
+#endif
+#if !defined(_WIN32)
+#include <poll.h>
+#endif
+
 using namespace dirwatch;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
@@ -109,6 +117,18 @@ WatcherOptions options_for(BackendKind k) {
     o.debounce = 30ms;
     o.poll_interval = 40ms;
     return o;
+}
+
+/// Give `p` an old creation (birth) time, as copy tools like ditto, Finder and cp -p do. Only
+/// macOS exposes a settable birth time; elsewhere this is a no-op.
+void backdate_birth_time([[maybe_unused]] const fs::path& p) {
+#if defined(__APPLE__)
+    attrlist al{};
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_CRTIME;
+    timespec ts{.tv_sec = 1577836800, .tv_nsec = 0};  // 2020-01-01
+    ::setattrlist(p.c_str(), &al, &ts, sizeof ts, 0);
+#endif
 }
 
 // Long enough for any in-flight event to be delivered and for the poll backend to rescan.
@@ -261,6 +281,43 @@ BACKEND_TEST("atomic save via temp file + rename reports only the target") {
     settle();
     CHECK(!r.any_about(d / ".config.json.tmp"));
     if (!got) r.dump();
+}
+
+BACKEND_TEST("copy via temp file + rename keeping an old creation date is Created") {
+    TempDir d;
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    REQUIRE(w.watch(d.path));
+    settle();
+
+    // What ditto / Finder do: write a temp file, give it the source's creation date, rename it.
+    write_file(d / ".copy.tmp", "payload");
+    backdate_birth_time(d / ".copy.tmp");
+    fs::rename(d / ".copy.tmp", d / "copied.txt");
+    EXPECT_EVENT(r, Action::Created, d / "copied.txt");
+    settle();
+    CHECK(!r.any_about(d / ".copy.tmp"));
+}
+
+BACKEND_TEST("directory moved out of an excluded subtree reports its contents") {
+    TempDir d;
+    fs::create_directories(d / "excluded/pkg/inner");
+    write_file(d / "excluded/pkg/a.csv");
+    write_file(d / "excluded/pkg/inner/b.csv");
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    REQUIRE(w.watch(d.path, {.exclude = {"excluded"}}));
+    settle();
+
+    fs::rename(d / "excluded/pkg", d / "pkg");
+    EXPECT_EVENT(r, Action::Created, d / "pkg");
+    EXPECT_EVENT(r, Action::Created, d / "pkg/a.csv");
+    EXPECT_EVENT(r, Action::Created, d / "pkg/inner/b.csv");
+    settle();
+    write_file(d / "pkg/inner/c.csv");  // and it is watched from now on
+    EXPECT_EVENT(r, Action::Created, d / "pkg/inner/c.csv");
 }
 
 BACKEND_TEST("exclude globs prune subtrees") {
@@ -438,6 +495,354 @@ BACKEND_TEST("stop and unsubscribe from inside a handler") {
     CHECK(!w.running());
 }
 
+namespace {
+
+/// Event lines "action relpath" for one watch, in delivery order.
+std::vector<std::string> lines(Recorder& r) {
+    std::lock_guard lk(r.m);
+    std::vector<std::string> out;
+    for (const auto& e : r.events) out.push_back(std::string(to_string(e.action)) + " " + to_utf8(e.relative_path()));
+    return out;
+}
+
+std::ptrdiff_t index_of(const std::vector<std::string>& v, const std::string& s) {
+    auto it = std::ranges::find(v, s);
+    return it == v.end() ? -1 : it - v.begin();
+}
+
+}  // namespace
+
+BACKEND_TEST("settle reports Settled once a file stops changing, after its Created") {
+    TempDir d;
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    WatchOptions o;
+    o.settle = 300ms;
+    REQUIRE(w.watch(d.path, o));
+    // Keep writing for a while: no Settled may arrive before the writes stop. (On Linux every
+    // close settles at once, so write through one open handle as a real copy would.)
+    {
+        std::ofstream f(d / "upload.bin", std::ios::binary);
+        for (int i = 0; i < 8; ++i) {
+            f << std::string(1024, 'x') << std::flush;
+            std::this_thread::sleep_for(60ms);
+        }
+        CHECK(index_of(lines(r), "settled upload.bin") < 0);  // still being written
+    }
+    EXPECT_EVENT(r, Action::Settled, d / "upload.bin", {}, 6000ms);
+    const auto l = lines(r);
+    CHECK(index_of(l, "created upload.bin") >= 0);
+    CHECK(index_of(l, "created upload.bin") < index_of(l, "settled upload.bin"));
+    CHECK(std::ranges::count(l, "settled upload.bin") == 1);
+    // Directories never settle; deleted files never settle.
+    fs::create_directories(d / "dir");
+    write_file(d / "gone.txt");
+    fs::remove(d / "gone.txt");
+    std::this_thread::sleep_for(900ms);
+    CHECK(index_of(lines(r), "settled dir") < 0);
+#if !defined(__linux__)  // Linux: closed after writing = settled, even if deleted right after
+    CHECK(index_of(lines(r), "settled gone.txt") < 0);
+#endif
+    CHECK(w.stats().settling_files == 0);
+}
+
+BACKEND_TEST("settle tracks the final name of a file renamed into place") {
+    TempDir d;
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    WatchOptions o;
+    o.settle = 800ms;
+    REQUIRE(w.watch(d.path, o));
+    write_file(d / "report.pdf.part", "partial");
+    settle();
+    fs::rename(d / "report.pdf.part", d / "report.pdf");
+    EXPECT_EVENT(r, Action::Settled, d / "report.pdf");
+#if !defined(__linux__)  // on Linux the close after writing settles the .part file at once
+    CHECK(index_of(lines(r), "settled report.pdf.part") < 0);
+#endif
+}
+
+BACKEND_TEST("report_existing reports what is already there as scanned Created") {
+    TempDir d;
+    fs::create_directories(d / "sub");
+    fs::create_directories(d / "skip");
+    write_file(d / "a.txt");
+    write_file(d / "sub/b.txt");
+    write_file(d / "skip/c.txt");
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    WatchOptions o;
+    o.report_existing = true;
+    o.exclude = {"skip"};
+    REQUIRE(w.watch(d.path, o));
+    EXPECT_EVENT(r, Action::Created, d / "sub/b.txt");
+    EXPECT_EVENT(r, Action::Created, d / "a.txt");
+    settle();
+    const auto l = lines(r);
+    CHECK(index_of(l, "created sub") >= 0 && index_of(l, "created sub") < index_of(l, "created sub/b.txt"));
+    CHECK(!r.any_about(d / "skip/c.txt"));
+    std::lock_guard lk(r.m);
+    for (const auto& e : r.events) CHECK(e.scanned);
+}
+
+BACKEND_TEST("rescan re-synchronises a watch") {
+    TempDir d;
+    write_file(d / "a.txt");
+    auto opts = options_for(kind);
+    opts.poll_interval = 60s;  // the poll backend would otherwise find the change by itself
+    Watcher w(opts);
+    Recorder r;
+    r.attach(w);
+    auto id = w.watch(d.path);
+    REQUIRE(id);
+    settle();
+    if (kind == BackendKind::Poll) {
+        write_file(d / "b.txt");  // missed until the next poll, a minute away
+        settle();
+        CHECK(!r.any_about(d / "b.txt"));
+        CHECK(w.rescan(*id));
+        EXPECT_EVENT(r, Action::Created, d / "b.txt");
+        CHECK(!r.any_about(d / "a.txt"));  // a diff, not a full report
+    } else {
+        CHECK(w.rescan(*id));
+        EXPECT_EVENT(r, Action::Created, d / "a.txt");
+        settle();
+        std::lock_guard lk(r.m);
+        // (FSEvents may also deliver a stray live event for the write made just before the watch.)
+        for (const auto& e : r.events)
+            if (e.action == Action::Created) CHECK(e.scanned);
+    }
+    CHECK(!w.rescan(*id + 100));
+}
+
+BACKEND_TEST("a lost root stays inert without rewatch") {
+    TempDir d;
+    fs::create_directories(d / "root");
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    std::atomic<int> lost{0};
+    w.on_state_change([&](WatchId, WatchState s) { lost += s == WatchState::Lost ? 1 : 0; });
+    auto id = w.watch(d / "root");
+    REQUIRE(id);
+    settle();
+    fs::remove_all(d / "root");
+    CHECK(r.wait_error(ErrorCode::RootRemoved));
+    settle();
+    CHECK(w.state(*id) == WatchState::Lost);
+    CHECK(lost == 1);
+    CHECK(w.stats().lost_watches == 1);
+    r.clear();
+    fs::create_directories(d / "root");
+    write_file(d / "root/new.txt");
+    std::this_thread::sleep_for(600ms);
+    CHECK(!r.any_about(d / "root/new.txt"));  // the poll backend used to resurrect it
+    CHECK(w.state(*id) == WatchState::Lost);
+    std::lock_guard lk(r.m);
+    CHECK(std::ranges::count_if(r.errors, [](const Error& e) { return e.code == ErrorCode::RootRemoved; }) == 1);
+}
+
+BACKEND_TEST("rewatch restores a root that comes back and reports its contents") {
+    TempDir d;
+    fs::create_directories(d / "share");
+    auto opts = options_for(kind);
+    opts.rewatch_interval = 50ms;
+    Watcher w(opts);
+    Recorder r;
+    r.attach(w);
+    std::mutex sm;
+    std::vector<WatchState> states;
+    w.on_state_change([&](WatchId, WatchState s) {
+        std::lock_guard lk(sm);
+        states.push_back(s);
+    });
+    WatchOptions o;
+    o.rewatch = true;
+    auto id = w.watch(d / "share", o);
+    REQUIRE(id);
+    settle();
+    fs::remove_all(d / "share");
+    CHECK(r.wait_error(ErrorCode::RootRemoved));
+    settle();
+    CHECK(w.state(*id) == WatchState::Lost);
+
+    fs::create_directories(d / "share");
+    write_file(d / "share/back.txt");
+    EXPECT_EVENT(r, Action::Created, d / "share/back.txt");
+    CHECK(w.state(*id) == WatchState::Active);
+    settle();
+    write_file(d / "share/live.txt");  // and it is really watched again
+    EXPECT_EVENT(r, Action::Created, d / "share/live.txt");
+    std::lock_guard lk(sm);
+    CHECK((states == std::vector{WatchState::Lost, WatchState::Active}));
+}
+
+BACKEND_TEST("batch handlers get a whole delivery round at once") {
+    TempDir d;
+    Watcher w(options_for(kind));
+    std::mutex m;
+    std::vector<std::size_t> sizes;
+    std::size_t total = 0;
+    Filter f;
+    f.include = {"*.txt"};
+    w.on_batch(Action::Created, f, [&](std::span<const Event> batch) {
+        std::lock_guard lk(m);
+        sizes.push_back(batch.size());
+        total += batch.size();
+    });
+    REQUIRE(w.watch(d.path));
+    for (int i = 0; i < 5; ++i) write_file(d.path / ("f" + std::to_string(i) + ".txt"));
+    write_file(d / "ignored.bin");
+    const auto deadline = std::chrono::steady_clock::now() + 4s;
+    for (;;) {
+        {
+            std::lock_guard lk(m);
+            if (total >= 5 || std::chrono::steady_clock::now() > deadline) break;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    settle();
+    std::lock_guard lk(m);
+    CHECK(total == 5);
+    CHECK(sizes.size() < 5);  // not one call per event
+    for (auto n : sizes) CHECK(n > 0);
+}
+
+BACKEND_TEST("a file replaced by a directory is Deleted then Created") {
+    TempDir d;
+    write_file(d / "thing");
+    // FSEvents can still deliver the write above if the stream starts right after it.
+    std::this_thread::sleep_for(1s);
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    REQUIRE(w.watch(d.path));
+    settle();
+    fs::remove(d / "thing");
+    fs::create_directories(d / "thing");
+    EXPECT_EVENT(r, Action::Created, d / "thing");
+    settle();
+    const auto l = lines(r);
+    CHECK(index_of(l, "modified thing") < 0);
+    CHECK(index_of(l, "deleted thing") >= 0 && index_of(l, "deleted thing") < index_of(l, "created thing"));
+}
+
+BACKEND_TEST("same-size rewrite that keeps the modification time is still Modified") {
+    // Simulates a coarse-timestamp filesystem: the poll backend relies on content hashes of
+    // recently modified files. Native backends get the event from the kernel.
+    TempDir d;
+    write_file(d / "f.txt", "aaaa");
+    const auto mtime = fs::last_write_time(d / "f.txt");
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    REQUIRE(w.watch(d.path));
+    settle();
+    { std::ofstream(d / "f.txt", std::ios::binary | std::ios::trunc) << "bbbb"; }
+    fs::last_write_time(d / "f.txt", mtime);
+    EXPECT_EVENT(r, Action::Modified, d / "f.txt");
+}
+
+BACKEND_TEST("directory-only exclude patterns leave same-named files alone") {
+    TempDir d;
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    WatchOptions o;
+    o.exclude = {"cache/"};
+    REQUIRE(w.watch(d.path, o));
+    fs::create_directories(d / "sub/cache");
+    write_file(d / "sub/cache/x.tmp");
+    write_file(d / "cache");  // a file, not a directory
+    EXPECT_EVENT(r, Action::Created, d / "cache");
+    settle();
+    CHECK(!r.any_about(d / "sub/cache/x.tmp"));
+    CHECK(!r.any_about(d / "sub/cache"));
+}
+
+BACKEND_TEST("deleting a file created shortly before the watch started is Deleted") {
+    TempDir d;
+    write_file(d / "recent.txt");
+    std::this_thread::sleep_for(1s);
+    Watcher w(options_for(kind));
+    Recorder r;
+    r.attach(w);
+    REQUIRE(w.watch(d.path));
+    settle();
+    fs::remove(d / "recent.txt");
+    EXPECT_EVENT(r, Action::Deleted, d / "recent.txt");
+}
+
+TEST("watch info, infos and stats describe the watcher") {
+    TempDir d;
+    fs::create_directories(d / "b");
+    Watcher w(options_for(BackendKind::Poll));
+    Recorder r;
+    r.attach(w);
+    WatchOptions o;
+    o.exclude = {"*.tmp"};
+    o.settle = 2s;
+    auto a = w.watch(d.path, o);
+    auto b = w.watch(d / "b", WatchOptions{.recursive = false});
+    REQUIRE(a && b);
+    auto ia = w.info(*a);
+    REQUIRE(ia);
+    CHECK(ia->root == d.path);
+    CHECK(ia->backend == BackendKind::Poll);
+    CHECK(ia->state == WatchState::Active);
+    CHECK(ia->options.exclude == std::vector<std::string>{"*.tmp"});
+    CHECK(ia->options.settle == 2s);
+    const auto all = w.infos();
+    REQUIRE(all.size() == 2);
+    CHECK(all[0].id == *a);
+    CHECK(!all[1].options.recursive);
+    CHECK(!w.info(999));
+
+    write_file(d / "x.txt");
+    CHECK(r.wait(Action::Created, d / "x.txt"));
+    const Stats s = w.stats();
+    CHECK(s.watches == 2);
+    CHECK(s.lost_watches == 0);
+    CHECK(s.events_delivered >= 1);
+    CHECK(s.settling_files == 1);  // x.txt: settle is 2 s
+    CHECK(w.unwatch(*a));
+    CHECK(w.stats().settling_files == 0);
+    CHECK(w.stats().watches == 1);
+}
+
+#if !defined(_WIN32)
+TEST("manual mode wait handle is readable exactly when dispatch() has work") {
+    TempDir d;
+    auto o = options_for(BackendKind::Native);
+    o.dispatch = DispatchMode::Manual;
+    Watcher w(o);
+    std::size_t got = 0;
+    w.on_any([&](const Event&) { ++got; });
+    const int fd = w.wait_handle();
+    REQUIRE(fd >= 0);
+    auto readable = [&](int timeout_ms) {
+        pollfd p{fd, POLLIN, 0};
+        return ::poll(&p, 1, timeout_ms) == 1 && (p.revents & POLLIN);
+    };
+    REQUIRE(w.watch(d.path));
+    CHECK(!readable(100));
+    write_file(d / "a.txt");
+    REQUIRE(readable(4000));
+    // Readable means ready now, not "something happened": no waiting needed.
+    CHECK(w.dispatch(0ms) >= 1);
+    CHECK(got >= 1);
+    std::this_thread::sleep_for(150ms);  // let any trailing events (e.g. Modified) through
+    w.dispatch(0ms);
+    CHECK(!readable(200));
+    WatcherOptions thread_mode;
+    Watcher t(thread_mode);
+    CHECK(t.wait_handle() == kNoWaitHandle);
+}
+#endif
+
 TEST("watch() validates its argument") {
     TempDir d;
     write_file(d / "file");
@@ -464,6 +869,48 @@ TEST("watcher can be destroyed from inside its own handler") {
     write_file(d / "x");
     for (int i = 0; i < 200 && !done; ++i) std::this_thread::sleep_for(20ms);
     CHECK(done);
+}
+
+TEST("dispatch() called from inside a handler returns instead of deadlocking") {
+    TempDir d;
+    auto o = options_for(BackendKind::Native);
+    o.dispatch = DispatchMode::Manual;
+    Watcher w(o);
+    std::atomic<int> nested{-1};
+    w.on_any([&](const Event&) {
+        if (nested < 0) nested = static_cast<int>(w.dispatch(std::chrono::milliseconds{0}));
+    });
+    REQUIRE(w.watch(d.path));
+    write_file(d / "x");
+    std::atomic<bool> finished{false};
+    std::thread t([&] {
+        const auto deadline = std::chrono::steady_clock::now() + 4s;
+        while (nested < 0 && std::chrono::steady_clock::now() < deadline) w.dispatch(100ms);
+        finished = true;
+    });
+    for (int i = 0; i < 300 && !finished; ++i) std::this_thread::sleep_for(20ms);
+    if (!finished) {
+        std::printf("  dispatch() deadlocked when re-entered from a handler\n");
+        std::fflush(stdout);
+        std::_Exit(1);  // the stuck thread cannot be joined
+    }
+    t.join();
+    CHECK(nested == 0);
+}
+
+TEST("ScopedSubscription follows its Watcher across a move and outlives it safely") {
+    Watcher a(options_for(BackendKind::Native));
+    ScopedSubscription s(a, a.on_any([](const Event&) {}));
+    Watcher b(std::move(a));
+    s.reset();
+    CHECK(!b.off(s.id()));  // already removed by the reset, from the Watcher it moved into
+
+    ScopedSubscription outlives;
+    {
+        Watcher c(options_for(BackendKind::Native));
+        outlives = ScopedSubscription(c, c.on_any([](const Event&) {}));
+    }
+    outlives.reset();  // the Watcher is gone: must be a harmless no-op
 }
 
 int main(int argc, char** argv) { return dwtest::run_all(argc, argv); }

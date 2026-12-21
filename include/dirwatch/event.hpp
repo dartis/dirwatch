@@ -20,12 +20,16 @@ using WatchId = std::uint64_t;
 ///  * Deleted  - entry disappeared (includes "moved out of every watched root").
 ///  * Renamed  - entry changed name, staying in the same parent directory.
 ///  * Moved    - entry changed parent directory (it may also have changed name).
+///  * Settled  - a file has finished being written: it stopped changing for WatchOptions::settle
+///               (on Linux also: it was closed after writing). Only for watches that enable it;
+///               always follows the file's Created/Modified/Renamed/Moved event.
 enum class Action : std::uint8_t {
     Created  = 1u << 0,
     Modified = 1u << 1,
     Deleted  = 1u << 2,
     Renamed  = 1u << 3,
     Moved    = 1u << 4,
+    Settled  = 1u << 5,
 };
 
 /// Kind of filesystem entry the event refers to.
@@ -46,7 +50,7 @@ public:
     constexpr ActionMask() noexcept = default;
     constexpr ActionMask(Action a) noexcept : bits_(static_cast<std::uint8_t>(a)) {}  // NOLINT(implicit)
 
-    [[nodiscard]] static constexpr ActionMask all() noexcept { return ActionMask{std::uint8_t{0x1F}}; }
+    [[nodiscard]] static constexpr ActionMask all() noexcept { return ActionMask{std::uint8_t{0x3F}}; }
     [[nodiscard]] static constexpr ActionMask none() noexcept { return ActionMask{}; }
 
     [[nodiscard]] constexpr bool contains(Action a) const noexcept {
@@ -108,6 +112,10 @@ struct Event {
     /// When the change was observed (first observation, if coalesced).
     std::chrono::system_clock::time_point time{};
 
+    /// True for Created events that come from a scan of what already exists (WatchOptions::
+    /// report_existing, Watcher::rescan(), a lost root coming back) rather than from a live change.
+    bool scanned = false;
+
     /// `path` relative to `root`.
     [[nodiscard]] std::filesystem::path relative_path() const { return path.lexically_relative(root); }
     /// `old_path` relative to `root` (empty unless Renamed/Moved).
@@ -123,6 +131,7 @@ struct Event {
         case Action::Deleted:  return "deleted";
         case Action::Renamed:  return "renamed";
         case Action::Moved:    return "moved";
+        case Action::Settled:  return "settled";
     }
     return "?";
 }
